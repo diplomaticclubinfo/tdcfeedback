@@ -389,7 +389,7 @@ function normalizeQuestionnaire(q) {
 }
 
 function catLabel(k) {
-  const found = ((state.questionnaire || DEFAULT_QUESTIONNAIRE).fields).find((f) => f.id === k);
+  const found = allFields().find((f) => f.id === k);
   if (found) return en(found.label);
   return String(k).replace(/([A-Z])/g, " $1").replace(/^./, (c) => c.toUpperCase()).trim();
 }
@@ -401,36 +401,69 @@ function toCamelId(label, existingIds) {
   while (existingIds.includes(id)) { id = base + n; n++; }
   return id;
 }
-async function loadQuestionnaire() {
+const D0 = DEFAULT_QUESTIONNAIRE;
+// ---------------------------------------------------------------------------
+// Questionnaire SETS. Each location can use its own questionnaire (header,
+// questions, thank-you message). The "main" set lives in settings/questionnaire
+// (so everything saved before sets existed keeps working); every other set is
+// settings/qset_<id>; the list of sets is settings/questionnaireSets.
+// ---------------------------------------------------------------------------
+const setDocId = (id) => (!id || id === "main") ? "questionnaire" : "qset_" + id;
+async function loadOneQuestionnaire(id) {
   try {
-    const snap = await Fs.getDoc(Fs.doc(db, "settings", "questionnaire"));
+    const snap = await Fs.getDoc(Fs.doc(db, "settings", setDocId(id)));
     if (snap.exists()) {
       const d = snap.data();
       if (Array.isArray(d.fields) && d.fields.length) {
-        state.questionnaire = normalizeQuestionnaire({
+        return normalizeQuestionnaire({
           headerTitle: d.headerTitle || D0.headerTitle, headerMessage: d.headerMessage || D0.headerMessage,
           footerTitle: d.footerTitle || D0.footerTitle, footerMessage: d.footerMessage || D0.footerMessage,
           fields: d.fields,
         });
-        return;
       }
       // Migrate from the earliest "rating categories only" version, if that's what was saved.
-      if (Array.isArray(d.ratingCategories) && d.ratingCategories.length) {
+      if (id === "main" && Array.isArray(d.ratingCategories) && d.ratingCategories.length) {
         const q = cloneQ(DEFAULT_QUESTIONNAIRE);
         const ratings = d.ratingCategories.map((c) => ({ id: c.id, type: "rating", label: c.label, required: true }));
         const nonRatings = q.fields.filter((f) => f.type !== "rating");
         const at = nonRatings.findIndex((f) => f.id === "likedBest");
         q.fields = [...nonRatings.slice(0, at), ...ratings, ...nonRatings.slice(at)];
-        state.questionnaire = normalizeQuestionnaire(q);
-        return;
+        return normalizeQuestionnaire(q);
       }
     }
   } catch (e) {}
-  state.questionnaire = cloneQ(DEFAULT_QUESTIONNAIRE);
+  return cloneQ(D0);
 }
-const D0 = DEFAULT_QUESTIONNAIRE;
+async function loadQuestionnaire() {
+  let sets = [];
+  try {
+    const idx = await Fs.getDoc(Fs.doc(db, "settings", "questionnaireSets"));
+    if (idx.exists() && Array.isArray(idx.data().sets)) sets = idx.data().sets.filter((x) => x && x.id);
+  } catch (e) {}
+  if (!sets.some((x) => x.id === "main")) sets.unshift({ id: "main", name: "Main questionnaire" });
+  sets.sort((x, y) => (y.id === "main") - (x.id === "main")); // main first
+  state.sets = sets; state.questionnaires = {};
+  for (const st of sets) state.questionnaires[st.id] = await loadOneQuestionnaire(st.id);
+  state.questionnaire = state.questionnaires.main;   // the main set, kept for older code paths
+}
+// Every question across all sets (first occurrence of each id wins) — used by exports and labels.
+function allFields() {
+  const seen = new Set(), out = [];
+  Object.values(state.questionnaires || {}).forEach((q) => (q.fields || []).forEach((f) => { if (!seen.has(f.id)) { seen.add(f.id); out.push(f); } }));
+  return out.length ? out : DEFAULT_QUESTIONNAIRE.fields;
+}
+function setIdForLocation(locId) {
+  const loc = (state.locations || []).find((l) => l.id === locId);
+  const id = (loc && loc.questionnaireId) || "main";
+  return state.questionnaires[id] ? id : "main";
+}
+// The questionnaire a feedback record was answered with.
+function setIdFor(rec) { return (rec.questionnaireId && state.questionnaires[rec.questionnaireId]) ? rec.questionnaireId : setIdForLocation(rec.locationId); }
+function setFor(rec) { return state.questionnaires[setIdFor(rec)] || state.questionnaires.main; }
+function setName(id) { const x = (state.sets || []).find((y) => y.id === id); return x ? x.name : id; }
 
-const state = { user: null, role: null, active: true, assignedLocationIds: [], profile: null, locations: [], questionnaire: cloneQ(DEFAULT_QUESTIONNAIRE), orgName: "Guest Feedback System" };
+const state = { user: null, role: null, active: true, assignedLocationIds: [], profile: null, locations: [], questionnaire: cloneQ(DEFAULT_QUESTIONNAIRE), sets: [{ id: "main", name: "Main questionnaire" }], questionnaires: {}, orgName: "Guest Feedback System" };
+state.questionnaires.main = state.questionnaire;
 
 document.getElementById("showSetup").addEventListener("click", (e) => { e.preventDefault(); document.getElementById("loginForm").style.display = "none"; document.getElementById("setupForm").style.display = "block"; });
 document.getElementById("showLogin").addEventListener("click", (e) => { e.preventDefault(); document.getElementById("setupForm").style.display = "none"; document.getElementById("loginForm").style.display = "block"; });
@@ -859,15 +892,15 @@ async function viewFeedbackList(main) {
   document.getElementById("fPrint").addEventListener("click", ()=>window.print());
   document.getElementById("fCsv").addEventListener("click", () => {
     const rows = applyClientFilters(fbCache);
-    const qFields = state.questionnaire.fields;
-    const header = ["Feedback ID","Date of Visit","Location", ...qFields.map((f)=>en(f.label).replace(/\{location\}/g,"[location]")), "Submitted At"];
+    const qFields = allFields();
+    const header = ["Feedback ID","Date of Visit","Location","Questionnaire", ...qFields.map((f)=>en(f.label).replace(/\{location\}/g,"[location]")), "Submitted At"];
     const cell = (r, f) => {
       if (f.type === "rating") return r.ratings?.[f.id] ?? "";
       let v = r[f.id] ?? "";
       if (f.type === "choice" && r[f.id + "Other"]) v += " — " + r[f.id + "Other"];
       return v;
     };
-    const lines = [header.map(csvEscape).join(",")].concat(rows.map((r)=>[r.feedbackId,fmtDate(r.dateOfVisit),r.locationName, ...qFields.map((f)=>cell(r,f)), fmtDateTime(r.submittedAt)].map(csvEscape).join(",")));
+    const lines = [header.map(csvEscape).join(",")].concat(rows.map((r)=>[r.feedbackId,fmtDate(r.dateOfVisit),r.locationName,setName(setIdFor(r)), ...qFields.map((f)=>cell(r,f)), fmtDateTime(r.submittedAt)].map(csvEscape).join(",")));
     downloadFile(`feedback-export-${Date.now()}.csv`, "\uFEFF"+lines.join("\n"), "text/csv;charset=utf-8");
   });
   await runQuery();
@@ -882,9 +915,9 @@ async function viewFeedbackDetail(main, id) {
   // Render every question currently configured (in the admin's chosen order),
   // then any answers this record holds for questions that have since been
   // removed/renamed — so historical feedback never silently loses data.
-  const qFields = state.questionnaire.fields;
+  const qFields = setFor(r).fields;
   const knownIds = new Set(qFields.map((f) => f.id));
-  const SYSTEM_KEYS = new Set(["feedbackId","locationId","locationName","dateOfVisit","ratings","submittedAt","updatedAt","status","createdBy","deleted","deletedAt","deletedBy","editedBy","editHistory"]);
+  const SYSTEM_KEYS = new Set(["feedbackId","locationId","locationName","dateOfVisit","ratings","submittedAt","updatedAt","status","createdBy","deleted","deletedAt","deletedBy","editedBy","editHistory","questionnaireId"]);
   const orphanKeys = Object.keys(r).filter((k) => !SYSTEM_KEYS.has(k) && !knownIds.has(k) && !(k.endsWith("Other") && knownIds.has(k.slice(0, -5))));
   const orphanRatingKeys = Object.keys(r.ratings || {}).filter((k) => !knownIds.has(k));
   const label = (f) => esc(en(f.label).replace(/\{location\}/g, r.locationName || "this location"));
@@ -933,7 +966,7 @@ async function viewFeedbackDetail(main, id) {
   }
 }
 function openEditFeedback(r) {
-  const editable = state.questionnaire.fields.filter((f) => f.type === "text" || f.type === "textarea");
+  const editable = setFor(r).fields.filter((f) => f.type === "text" || f.type === "textarea");
   openModal(`
     <h3>Edit Feedback ${r.feedbackId}</h3>
     ${editable.map((f) => `<div class="field"><label>${esc(en(f.label).replace(/\{location\}/g, r.locationName || "this location"))}</label>
@@ -959,11 +992,12 @@ async function viewLocations(main) {
         <h3 style="margin:0">Locations</h3><button class="btn btn-gold btn-sm" id="addLocBtn">+ Add Location</button>
       </div>
       <div class="table-scroll"><table>
-        <thead><tr><th>Name</th><th>Status</th><th>Order</th><th>Notify Emails</th><th>Actions</th></tr></thead>
+        <thead><tr><th>Name</th><th>Status</th><th>Order</th><th>Questionnaire</th><th>Notify Emails</th><th>Actions</th></tr></thead>
         <tbody>${state.locations.map((l)=>`
           <tr><td>${esc(l.name)}${l.nameAr ? `<div dir="rtl" style="font-size:12px;color:var(--ink-soft);text-align:left">${esc(l.nameAr)}</div>` : ""}</td><td><span class="badge ${l.active?"green":"gray"}">${l.active?"Active":"Inactive"}</span></td><td>${l.displayOrder??"-"}</td>
+          <td>${esc(setName(state.questionnaires[l.questionnaireId] ? l.questionnaireId : "main"))}</td>
           <td>${(l.notifyEmails||[]).length ? `${l.notifyEmails.length} configured` : `<span class="badge gray">None set</span>`}</td>
-          <td style="white-space:normal"><a href="#" data-edit="${l.id}">Edit</a> · <a href="#" data-toggle="${l.id}">${l.active?"Deactivate":"Activate"}</a> · <a href="#/qrcodes">QR</a> · <a href="#" data-del="${l.id}" style="color:var(--red)">Delete</a></td></tr>`).join("")||`<tr><td colspan="5">No locations yet.</td></tr>`}</tbody>
+          <td style="white-space:normal"><a href="#" data-edit="${l.id}">Edit</a> · <a href="#" data-toggle="${l.id}">${l.active?"Deactivate":"Activate"}</a> · <a href="#/qrcodes">QR</a> · <a href="#" data-del="${l.id}" style="color:var(--red)">Delete</a></td></tr>`).join("")||`<tr><td colspan="6">No locations yet.</td></tr>`}</tbody>
       </table></div>
     </div>`;
   document.getElementById("addLocBtn").addEventListener("click", () => openLocationModal());
@@ -986,6 +1020,9 @@ function openLocationModal(loc) {
     <div class="field"><label>Location Name — العربية (optional)</label><input id="lNameAr" dir="rtl" class="ar-input" value="${esc(loc?.nameAr||"")}" placeholder="Shown to guests who choose Arabic; if empty, the English name is shown">`+`</div>
     <div class="field"><label>Description</label><textarea id="lDesc">${esc(loc?.description||"")}</textarea></div>
     <div class="field"><label>Display Order</label><input type="number" id="lOrder" value="${loc?.displayOrder ?? state.locations.length+1}"></div>
+    <div class="field"><label>Questionnaire (the questions guests are asked)</label>
+      <select id="lSet">${state.sets.map((st) => `<option value="${esc(st.id)}" ${((state.questionnaires[loc?.questionnaireId] ? loc.questionnaireId : "main") === st.id) ? "selected" : ""}>${esc(st.name)}</option>`).join("")}</select>
+      <div style="font-size:12px;color:var(--ink-soft);margin-top:6px">Create and edit questionnaires under Settings → Questionnaire Builder.</div></div>
     <div class="field">
       <label>Extra Notification Emails (optional)</label>
       <input id="lNotifyEmails" value="${esc((Array.isArray(loc?.extraEmails) ? loc.extraEmails : (loc?.notifyEmails||[])).join(", "))}" placeholder="manager@example.com, supervisor@example.com">
@@ -1005,7 +1042,7 @@ function openLocationModal(loc) {
       fromDestinations = recips.filter((r) => r.active !== false && (r.locationIds || []).includes(loc.id)).map((r) => r.email);
     }
     const notifyEmails = mergeEmails(extraEmails, fromDestinations);
-    const data = { name, nameAr: document.getElementById("lNameAr").value.trim(), description: document.getElementById("lDesc").value.trim(), displayOrder: Number(document.getElementById("lOrder").value)||0, notifyEmails, extraEmails, active: document.getElementById("lActive").checked, slug, updatedAt: Fs.serverTimestamp() };
+    const data = { name, nameAr: document.getElementById("lNameAr").value.trim(), description: document.getElementById("lDesc").value.trim(), displayOrder: Number(document.getElementById("lOrder").value)||0, questionnaireId: document.getElementById("lSet").value, notifyEmails, extraEmails, active: document.getElementById("lActive").checked, slug, updatedAt: Fs.serverTimestamp() };
     if (isEdit) await Fs.updateDoc(Fs.doc(db,"locations",loc.id), data);
     else { data.createdAt = Fs.serverTimestamp(); await Fs.addDoc(Fs.collection(db,"locations"), data); }
     toast("Location saved.", "success"); closeModal(); router();
@@ -1289,7 +1326,7 @@ async function viewSettings(main) {
         <summary style="cursor:pointer;font-size:13px;color:var(--ink-soft)">The email name of each of your questions</summary>
         <div class="table-scroll" style="margin-top:8px"><table>
           <thead><tr><th>Question</th><th>Type this in the template</th></tr></thead>
-          <tbody>${state.questionnaire.fields.map((f) => `<tr><td style="white-space:normal">${esc(en(f.label).replace(/\{location\}/g, "[location]"))}</td><td><code>{{answer_${esc(f.id)}}}</code></td></tr>`).join("")}</tbody>
+          <tbody>${state.sets.map((st) => `<tr><td colspan="2" style="background:#f6f4ef;font-weight:700">${esc(st.name)}</td></tr>` + (state.questionnaires[st.id].fields || []).map((f) => `<tr><td style="white-space:normal">${esc(en(f.label).replace(/\{location\}/g, "[location]"))}</td><td><code>{{answer_${esc(f.id)}}}</code></td></tr>`).join("")).join("")}</tbody>
         </table></div>
         <p style="font-size:12px;color:var(--ink-soft)">Copy the name exactly — capital letters matter. For "How did you hear about us?" you can also use <code>{{heard_about_us}}</code>.</p>
       </details>
@@ -1308,7 +1345,7 @@ async function viewSettings(main) {
         <div id="ejsResult" style="margin-top:12px;font-size:13.5px;line-height:1.6"></div>
       </div>
     </div>
-    <div class="panel card">
+    <div class="panel card" id="qPanel">
       <h3>Questionnaire Builder</h3>
       <p style="color:var(--ink-soft);font-size:13px;margin-top:-6px">
         Full control over the guest feedback form: the header, every question (add, edit, delete, reorder), and the
@@ -1318,6 +1355,18 @@ async function viewSettings(main) {
         <br><br><b>English &amp; Arabic:</b> every piece of text has an English box and an Arabic (العربية) box. Guests choose their language on the form.
         If an Arabic box is left empty, Arabic guests simply see the English text for that item. Guests' answers are always saved in English behind the scenes, so your reports, filters and exports aren't affected by language.
       </p>
+
+      <div style="padding:14px;border:1px solid var(--line);border-radius:12px;background:#faf9f6;margin:14px 0 4px">
+        <label>Questionnaire you are editing</label>
+        <p style="font-size:12.5px;color:var(--ink-soft);margin:0 0 8px">Different locations can use different questionnaires — for example one for your restaurants and another for the spa and salon, each with its own questions, header and thank-you message. The guest form switches automatically to match the location.</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <select id="qSetSelect" style="flex:1;min-width:220px"></select>
+          <button class="btn btn-outline btn-sm" id="qSetNew">+ New questionnaire</button>
+          <button class="btn btn-outline btn-sm" id="qSetRename">Rename</button>
+          <button class="btn btn-outline btn-sm" id="qSetDelete" style="color:var(--red)">Delete</button>
+        </div>
+        <div id="qSetLocs" style="margin-top:12px"></div>
+      </div>
 
       <h4 style="margin:18px 0 8px">Header (top of the form)</h4>
       <div class="bi-grid">
@@ -1408,7 +1457,7 @@ async function viewSettings(main) {
           const res = await fetch(formUrl + (formUrl.includes("?") ? "&" : "?") + "nocache=" + Date.now(), { cache: "no-store" });
           if (!res.ok) throw new Error("HTTP " + res.status);
           const m = (await res.text()).match(/GFS_FORM_VERSION\s*=\s*(\d+)/);
-          if (m && +m[1] >= 3) good("Your live guest form (feedback.html) is the up-to-date version.");
+          if (m && +m[1] >= 4) good("Your live guest form (feedback.html) is the up-to-date version.");
           else bad("Your <b>live guest form is an OLD version</b> — that is why new email names like <code>{{heard_about_us}}</code> stay empty. Upload the newest <b>feedback.html</b> to your website (replacing the old one), then reload it with Ctrl+F5 (on a phone, clear the browser's cache).");
         } catch (e) { lines.push(`<div style="color:var(--amber)">⚠ Couldn't read the guest form at that address (${esc(e.message || e)}). Check the address, and make sure you uploaded the newest feedback.html.</div>`); }
       } else lines.push(`<div style="color:var(--amber)">⚠ Type the web address of your guest form above so I can check it is the newest version.</div>`);
@@ -1446,7 +1495,9 @@ async function viewSettings(main) {
 
   // ---- Questionnaire Builder ----
   const TYPE_LABELS = { text: "Short text", textarea: "Long text", choice: "Choice", rating: "Rating" };
-  let workingQ = cloneQ(state.questionnaire);
+  let selectedSetId = "main";
+  let workingQ = cloneQ(state.questionnaires.main);
+  let qDirty = false;   // unsaved changes in the builder
   const fillTexts = () => {
     document.getElementById("qHeaderTitle").value = en(workingQ.headerTitle); document.getElementById("qHeaderTitleAr").value = ar(workingQ.headerTitle);
     document.getElementById("qHeaderMessage").value = en(workingQ.headerMessage); document.getElementById("qHeaderMessageAr").value = ar(workingQ.headerMessage);
@@ -1533,6 +1584,92 @@ async function viewSettings(main) {
   });
   document.getElementById("qNewLabel").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); document.getElementById("qAddBtn").click(); } });
 
+  // ---- Choosing / creating / renaming / deleting questionnaires ----
+  const setSelect = document.getElementById("qSetSelect");
+  const v = (id) => document.getElementById(id).value.trim();
+  const readTexts = () => {
+    workingQ.headerTitle = { en: v("qHeaderTitle"), ar: v("qHeaderTitleAr") };
+    workingQ.headerMessage = { en: v("qHeaderMessage"), ar: v("qHeaderMessageAr") };
+    workingQ.footerTitle = { en: v("qFooterTitle"), ar: v("qFooterTitleAr") };
+    workingQ.footerMessage = { en: v("qFooterMessage"), ar: v("qFooterMessageAr") };
+  };
+  const locSetId = (l) => (state.questionnaires[l.questionnaireId] ? l.questionnaireId : "main");
+  function renderSetBar() {
+    setSelect.innerHTML = state.sets.map((st) => `<option value="${esc(st.id)}" ${st.id === selectedSetId ? "selected" : ""}>${esc(st.name)}${st.id === "main" ? " (default)" : ""}</option>`).join("");
+    document.getElementById("qSetDelete").style.display = selectedSetId === "main" ? "none" : "";
+    const wrap = document.getElementById("qSetLocs");
+    if (selectedSetId === "main") {
+      const using = state.locations.filter((l) => locSetId(l) === "main");
+      wrap.innerHTML = `<div style="font-size:12.5px;color:var(--ink-soft)"><b>Used by:</b> ${using.length ? using.map((l) => esc(l.name)).join(", ") : "no locations"}. Locations that haven't been given another questionnaire use this one. To move a location, open the other questionnaire here and tick it, or change it under Locations → Edit.</div>`;
+    } else {
+      wrap.innerHTML = `<label style="margin-bottom:4px">Locations that use this questionnaire</label>
+        <div class="checkbox-list">${state.locations.map((l) => { const cur = locSetId(l); return `<label><input type="checkbox" class="qSetLoc" value="${esc(l.id)}" ${cur === selectedSetId ? "checked" : ""}> ${esc(l.name)}${cur !== "main" && cur !== selectedSetId ? ` <span class="badge gray">now: ${esc(setName(cur))}</span>` : ""}</label>`; }).join("") || "<span style='color:var(--ink-soft)'>No locations yet.</span>"}</div>
+        <div style="font-size:12px;color:var(--ink-soft);margin-top:6px">Ticked locations switch to this questionnaire when you click <b>Save Questionnaire</b>. Un-ticked ones go back to the default.</div>`;
+    }
+  }
+  function loadSelected() { workingQ = cloneQ(state.questionnaires[selectedSetId]); qDirty = false; fillTexts(); renderFieldsEditor(); renderSetBar(); }
+  const saveSetIndex = () => Fs.setDoc(Fs.doc(db, "settings", "questionnaireSets"), { sets: state.sets, updatedAt: Fs.serverTimestamp() });
+  const setContentDoc = (q) => ({ headerTitle: q.headerTitle, headerMessage: q.headerMessage, footerTitle: q.footerTitle, footerMessage: q.footerMessage, fields: q.fields, updatedAt: Fs.serverTimestamp() });
+
+  // anything typed or clicked in the builder counts as an unsaved change
+  const panel = document.getElementById("qPanel");
+  const quiet = new Set(["qSetSelect", "qNewType", "qNewLabel", "qNewLabelAr"]);
+  panel.addEventListener("input", (e) => { if (!quiet.has(e.target.id)) qDirty = true; });
+  panel.addEventListener("change", (e) => { if (!quiet.has(e.target.id)) qDirty = true; });
+  panel.addEventListener("click", (e) => { if (e.target.closest(".qUp, .qDown, .qDel, #qAddBtn, #qResetBtn")) qDirty = true; });
+
+  setSelect.addEventListener("change", (e) => {
+    if (qDirty && !confirm("You have unsaved changes in this questionnaire. Switch anyway and lose them?")) { e.target.value = selectedSetId; return; }
+    selectedSetId = e.target.value; loadSelected();
+  });
+  document.getElementById("qSetNew").addEventListener("click", () => {
+    openModal(`
+      <h3>New questionnaire</h3>
+      <div class="field"><label>Name (only you see this)</label><input id="nsName" placeholder="e.g. Spa &amp; Salon"></div>
+      <div class="field"><label>Start from</label>
+        <select id="nsFrom"><option value="copy">A copy of what I'm editing now (“${esc(setName(selectedSetId))}”)</option><option value="default">The original default questions</option></select></div>
+      <div class="modal-actions"><button class="btn btn-outline" id="nsCancel">Cancel</button><button class="btn btn-gold" id="nsGo">Create</button></div>`);
+    document.getElementById("nsCancel").addEventListener("click", closeModal);
+    document.getElementById("nsGo").addEventListener("click", async () => {
+      const name = v("nsName");
+      if (!name) return toast("Give the new questionnaire a name.", "error");
+      if (state.sets.some((x) => x.name.toLowerCase() === name.toLowerCase())) return toast("A questionnaire with that name already exists.", "error");
+      let content;
+      if (document.getElementById("nsFrom").value === "copy") { readTexts(); content = cloneQ(workingQ); } else content = cloneQ(DEFAULT_QUESTIONNAIRE);
+      const id = toCamelId(name, state.sets.map((x) => x.id));
+      document.getElementById("nsGo").disabled = true;
+      try {
+        await Fs.setDoc(Fs.doc(db, "settings", setDocId(id)), setContentDoc(content));
+        state.sets.push({ id, name }); state.questionnaires[id] = content;
+        await saveSetIndex();
+        await writeAudit("Questionnaire created", name);
+        closeModal(); selectedSetId = id; loadSelected();
+        toast(`“${name}” created. Edit its questions below, tick the locations that should use it, then click Save Questionnaire.`, "success");
+      } catch (err) { console.error(err); toast("Could not create it: " + (err.message || err), "error"); document.getElementById("nsGo").disabled = false; }
+    });
+  });
+  document.getElementById("qSetRename").addEventListener("click", async () => {
+    const name = (prompt("Name for this questionnaire:", setName(selectedSetId)) || "").trim();
+    if (!name) return;
+    if (state.sets.some((x) => x.id !== selectedSetId && x.name.toLowerCase() === name.toLowerCase())) return toast("A questionnaire with that name already exists.", "error");
+    try { state.sets.find((x) => x.id === selectedSetId).name = name; await saveSetIndex(); renderSetBar(); toast("Renamed.", "success"); }
+    catch (err) { toast("Could not rename: " + (err.message || err), "error"); }
+  });
+  document.getElementById("qSetDelete").addEventListener("click", async () => {
+    if (selectedSetId === "main") return;
+    const name = setName(selectedSetId), users = state.locations.filter((l) => locSetId(l) === selectedSetId);
+    if (!confirm(`Delete the questionnaire “${name}”?\n\n${users.length ? `These locations will go back to the default questionnaire: ${users.map((l) => l.name).join(", ")}.\n\n` : ""}Feedback already collected with it is kept.`)) return;
+    try {
+      for (const l of users) await Fs.updateDoc(Fs.doc(db, "locations", l.id), { questionnaireId: "main" });
+      await Fs.deleteDoc(Fs.doc(db, "settings", setDocId(selectedSetId)));
+      state.sets = state.sets.filter((x) => x.id !== selectedSetId); delete state.questionnaires[selectedSetId];
+      await saveSetIndex(); await loadLocations();
+      await writeAudit("Questionnaire deleted", name);
+      selectedSetId = "main"; loadSelected(); toast(`“${name}” deleted.`, "success");
+    } catch (err) { console.error(err); toast("Could not delete: " + (err.message || err), "error"); }
+  });
+  renderSetBar();
+
   document.getElementById("qResetBtn").addEventListener("click", () => {
     if (!confirm("Reset the whole questionnaire (header, questions, thank-you message) back to the original default? You still need to click Save afterwards.")) return;
     workingQ = cloneQ(DEFAULT_QUESTIONNAIRE);
@@ -1541,11 +1678,7 @@ async function viewSettings(main) {
   });
 
   document.getElementById("qSaveBtn").addEventListener("click", async () => {
-    const v = (id) => document.getElementById(id).value.trim();
-    workingQ.headerTitle = { en: v("qHeaderTitle"), ar: v("qHeaderTitleAr") };
-    workingQ.headerMessage = { en: v("qHeaderMessage"), ar: v("qHeaderMessageAr") };
-    workingQ.footerTitle = { en: v("qFooterTitle"), ar: v("qFooterTitleAr") };
-    workingQ.footerMessage = { en: v("qFooterMessage"), ar: v("qFooterMessageAr") };
+    readTexts();
     if (!workingQ.headerTitle.en) return toast("The English header title can't be empty.", "error");
     if (workingQ.fields.some((f) => !en(f.label).trim())) return toast("Every question needs its English text (the Arabic is optional).", "error");
     if (workingQ.fields.some((f) => f.type === "choice" && (f.options || []).length < 2)) return toast("Choice questions need at least 2 answer options.", "error");
@@ -1553,14 +1686,22 @@ async function viewSettings(main) {
     if (badOpts) toast(`Heads up: "${en(badOpts.label)}" has Arabic for only some of its options — the others will show in English to Arabic guests. Check the Arabic list has the same number of items as the English.`, "error");
     const btn = document.getElementById("qSaveBtn"); btn.disabled = true;
     try {
-      await Fs.setDoc(Fs.doc(db, "settings", "questionnaire"), {
-        headerTitle: workingQ.headerTitle, headerMessage: workingQ.headerMessage,
-        footerTitle: workingQ.footerTitle, footerMessage: workingQ.footerMessage,
-        fields: workingQ.fields, updatedAt: Fs.serverTimestamp(),
-      }, { merge: true });
-      state.questionnaire = cloneQ(workingQ);
-      await writeAudit("Questionnaire updated", `${workingQ.fields.length} questions`);
-      toast("Questionnaire saved. New guest submissions will use it.", "success");
+      await Fs.setDoc(Fs.doc(db, "settings", setDocId(selectedSetId)), setContentDoc(workingQ), { merge: true });
+      state.questionnaires[selectedSetId] = cloneQ(workingQ);
+      if (selectedSetId === "main") state.questionnaire = state.questionnaires.main;
+      // Which locations use this questionnaire (the ticked ones)
+      if (selectedSetId !== "main") {
+        const ticked = new Set([...document.querySelectorAll(".qSetLoc:checked")].map((c) => c.value));
+        for (const l of state.locations) {
+          const cur = locSetId(l);
+          if (ticked.has(l.id) && cur !== selectedSetId) await Fs.updateDoc(Fs.doc(db, "locations", l.id), { questionnaireId: selectedSetId });
+          else if (!ticked.has(l.id) && cur === selectedSetId) await Fs.updateDoc(Fs.doc(db, "locations", l.id), { questionnaireId: "main" });
+        }
+        await loadLocations();
+      }
+      qDirty = false; renderSetBar();
+      await writeAudit("Questionnaire updated", `${setName(selectedSetId)}: ${workingQ.fields.length} questions`);
+      toast(`“${setName(selectedSetId)}” saved. New guest submissions will use it.`, "success");
     } catch (err) { console.error(err); toast("Could not save: " + err.message, "error"); }
     finally { btn.disabled = false; }
   });

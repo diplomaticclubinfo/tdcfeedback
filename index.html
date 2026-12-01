@@ -88,6 +88,9 @@ label{font-size:14px;font-weight:600;color:var(--ink-soft);display:block;margin-
 fieldset{border:none;padding:0;margin:0}
 
 /* Language toggle + Arabic/RTL support */
+.pending{visibility:hidden}
+.skel{height:130px;border-radius:16px;margin:14px 0;background:linear-gradient(90deg,#f0efec 25%,#e6e1d8 37%,#f0efec 63%);background-size:400% 100%;animation:sk 1.4s ease infinite}
+@keyframes sk{0%{background-position:100% 50%}100%{background-position:0 50%}}
 .lang-bar{display:flex;justify-content:center;gap:8px;padding:0;margin:0 0 18px}
 .lang-btn{border:1.5px solid rgba(255,255,255,.35);background:transparent;padding:6px 16px;border-radius:999px;
   font-size:13px;font-weight:700;cursor:pointer;color:rgba(255,255,255,.85);touch-action:manipulation}
@@ -136,8 +139,8 @@ html[dir="rtl"] .required:after{content:" *"}
       <button type="button" class="lang-btn" data-setlang="ar">العربية</button>
     </div>
     <div class="org" id="orgNamePublic">GUEST FEEDBACK SYSTEM</div>
-    <h1 id="pf-heroTitle">We appreciate your feedback</h1>
-    <p id="pf-heroMessage">Please take a moment to share your comments by completing this short form.</p>
+    <h1 id="pf-heroTitle" class="pending">We appreciate your feedback</h1>
+    <p id="pf-heroMessage" class="pending">Please take a moment to share your comments by completing this short form.</p>
   </div>
   <div class="wrap">
     <form id="feedbackForm" novalidate>
@@ -171,8 +174,7 @@ html[dir="rtl"] .required:after{content:" *"}
 // ============================================================================
 // FIREBASE CONFIG — same project/config as your admin-dashboard.html file.
 // ============================================================================
-const GFS_FORM_VERSION = 3; // the admin's "Check & Send Test Email" reads this to tell whether the live guest form is up to date
-const firebaseConfig = {
+const GFS_FORM_VERSION = 4; // the admin's "Check & Send Test Email" reads this to tell whether the live guest form is up to date
   apiKey: "AIzaSyCqk1GufuU0smv4U_EHYaXQcl0eXzGhE5Y",
 
   authDomain: "guest-feedback-f27fb.firebaseapp.com",
@@ -236,6 +238,7 @@ const UI = {
     loadLocationsFail: "Could not load locations. Please refresh.",
     submitFail: "We're sorry, but your feedback could not be submitted at this moment. Please try again.",
     yourVisit: "your visit",
+    chooseLocationFirst: "Please choose where you visited above — the questions for that place will appear here.",
   },
   ar: {
     unavailableTitle: "رابط الملاحظات هذا لم يعد متاحًا",
@@ -263,6 +266,7 @@ const UI = {
     loadLocationsFail: "تعذر تحميل المواقع. يرجى تحديث الصفحة.",
     submitFail: "نأسف، تعذر إرسال ملاحظاتك في الوقت الحالي. يرجى المحاولة مرة أخرى.",
     yourVisit: "زيارتك",
+    chooseLocationFirst: "يرجى اختيار المكان الذي زرته أعلاه — وستظهر هنا الأسئلة الخاصة به.",
   },
 };
 function t(key, ...args) {
@@ -424,24 +428,63 @@ dynamicFields.addEventListener("click", (e) => {
   }
 });
 
-async function loadQuestionnaire() {
+// ---------------------------------------------------------------------------
+// Questionnaire SETS. Each location can use its own questionnaire (its own
+// header, questions and thank-you message) — e.g. one for the restaurants and
+// another for the spa. The "main" set is stored in settings/questionnaire (so
+// everything created before sets existed keeps working); every other set is
+// stored in settings/qset_<id>. A location with no set assigned uses "main".
+// ---------------------------------------------------------------------------
+const setCache = {};
+let currentSetId = null;   // which set's questions are on screen right now (null = none yet)
+let multiSet = false;      // true when the active locations use more than one set
+let setToken = 0;          // guards against out-of-order loads if the guest switches locations quickly
+const setDocId = (id) => (!id || id === "main") ? "questionnaire" : "qset_" + id;
+function revealHero() { document.getElementById("pf-heroTitle").classList.remove("pending"); document.getElementById("pf-heroMessage").classList.remove("pending"); }
+
+async function loadSet(setId) {
+  setId = setId || "main";
+  if (setCache[setId]) return setCache[setId];
+  let q = null;
   try {
-    const snap = await Fs.getDoc(Fs.doc(db, "settings", "questionnaire"));
+    const snap = await Fs.getDoc(Fs.doc(db, "settings", setDocId(setId)));
     if (snap.exists() && Array.isArray(snap.data().fields) && snap.data().fields.length) {
       const d = snap.data();
-      questionnaire = {
+      q = {
         headerTitle: d.headerTitle || DEFAULT_QUESTIONNAIRE.headerTitle,
         headerMessage: d.headerMessage || DEFAULT_QUESTIONNAIRE.headerMessage,
         footerTitle: d.footerTitle || DEFAULT_QUESTIONNAIRE.footerTitle,
         footerMessage: d.footerMessage || DEFAULT_QUESTIONNAIRE.footerMessage,
         fields: d.fields,
       };
-      renderDynamicFields(questionnaire.fields);
-      applyLanguage();
     }
-  } catch (e) { /* keep showing the default set if this fails */ }
+  } catch (e) { console.warn("[Questionnaire] could not load", setId, e); }
+  if (!q && setId !== "main") return loadSet("main");   // set was deleted or can't be read -> use the main questionnaire
+  const res = { id: setId, q: q || DEFAULT_QUESTIONNAIRE };
+  setCache[setId] = res;
+  return res;
 }
-loadQuestionnaire();
+function applySet(res) {
+  questionnaire = res.q; currentSetId = res.id;
+  renderDynamicFields(questionnaire.fields);
+  applyLanguage();
+  revealHero();
+}
+async function showHint() {   // several questionnaires exist and no location is chosen yet
+  const res = await loadSet("main");
+  questionnaire = res.q; currentSetId = null;
+  dynamicFields.innerHTML = `<div class="step-card"><p class="section-sub" style="margin:0" data-i18n="chooseLocationFirst"></p></div>`;
+  applyLanguage(); revealHero();
+}
+async function activateForLocation(locId) {
+  const my = ++setToken;
+  const loc = locationsData.find((l) => l.id === locId);
+  if (!loc) { if (multiSet) await showHint(); return; }
+  const res = await loadSet(loc.questionnaireId || "main");
+  if (my !== setToken) return;
+  if (res.id === currentSetId) { retranslateDynamicFields(); return; }   // same questions: keep what the guest already typed
+  applySet(res);
+}
 
 function validEmail(v) { return !v || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v); }
 
@@ -536,9 +579,9 @@ document.querySelectorAll(".lang-btn").forEach((b) => b.addEventListener("click"
   localStorage.setItem("gfs_lang", lang);
   applyLanguage();
 }));
-locationSelect.addEventListener("change", retranslateDynamicFields);
+locationSelect.addEventListener("change", () => activateForLocation(locationSelect.value));
 
-renderDynamicFields(questionnaire.fields); // first paint, doesn't wait on locations/questionnaire to finish loading
+dynamicFields.innerHTML = `<div class="skel"></div><div class="skel"></div>`; // shown for a moment while the right questionnaire is found
 applyLanguage();
 
 async function loadLocations() {
@@ -552,9 +595,16 @@ async function loadLocations() {
     locationSelect.value = match.id; locationSelect.disabled = true; lockedLocation = true;
     document.getElementById("pf-lockedNote").style.display = "block";
   }
-  applyLanguage();
+  const usedSets = [...new Set(locationsData.map((l) => l.questionnaireId || "main"))];
+  multiSet = usedSets.length > 1;
+  if (locationSelect.value) await activateForLocation(locationSelect.value);   // scanned a location's QR code
+  else if (multiSet) await showHint();
+  else applySet(await loadSet(usedSets[0] || "main"));
 }
-loadLocations().catch((err) => { console.error(err); toast(t("loadLocationsFail"), "error"); });
+loadLocations().catch(async (err) => {
+  console.error(err); toast(t("loadLocationsFail"), "error");
+  applySet(await loadSet("main"));   // still let the guest see the form
+});
 
 // ---------------------------------------------------------------------------
 // Email notification (EmailJS) — best-effort, browser-side. Configure the
@@ -660,6 +710,7 @@ form.addEventListener("submit", async (e) => {
   const feedbackData = {
     locationId: locationSelect.value, locationName: loc ? loc.name : "",
     dateOfVisit: dateInput.value,
+    questionnaireId: currentSetId || "main",
     ...result.data,
   };
 
@@ -696,9 +747,10 @@ form.addEventListener("submit", async (e) => {
   }
 });
 
-document.getElementById("pf-anotherBtn").addEventListener("click", () => {
-  renderDynamicFields(questionnaire.fields); // rebuilding the dynamic questions gives a clean blank slate
+document.getElementById("pf-anotherBtn").addEventListener("click", async () => {
   if (!lockedLocation) locationSelect.value = "";
+  if (multiSet && !lockedLocation) await showHint();
+  else renderDynamicFields(questionnaire.fields); // rebuilding the dynamic questions gives a clean blank slate
   dateInput.value = todayStr;
   document.getElementById("pf-thankyouView").style.display = "none";
   document.getElementById("feedbackForm").style.display = "block";
