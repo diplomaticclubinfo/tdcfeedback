@@ -372,6 +372,7 @@ function normalizeQuestionnaire(q) {
     headerMessage: withDefaultAr(q.headerMessage, D.headerMessage),
     footerTitle: withDefaultAr(q.footerTitle, D.footerTitle),
     footerMessage: withDefaultAr(q.footerMessage, D.footerMessage),
+    emailTemplateId: (q.emailTemplateId || "").trim(),
     fields: (q.fields || []).map((f) => {
       const def = D.fields.find((x) => x.id === f.id);
       const nf = { ...f, label: withDefaultAr(f.label, def && def.label) };
@@ -418,6 +419,7 @@ async function loadOneQuestionnaire(id) {
         return normalizeQuestionnaire({
           headerTitle: d.headerTitle || D0.headerTitle, headerMessage: d.headerMessage || D0.headerMessage,
           footerTitle: d.footerTitle || D0.footerTitle, footerMessage: d.footerMessage || D0.footerMessage,
+          emailTemplateId: d.emailTemplateId || "",
           fields: d.fields,
         });
       }
@@ -460,6 +462,12 @@ function setIdForLocation(locId) {
 // The questionnaire a feedback record was answered with.
 function setIdFor(rec) { return (rec.questionnaireId && state.questionnaires[rec.questionnaireId]) ? rec.questionnaireId : setIdForLocation(rec.locationId); }
 function setFor(rec) { return state.questionnaires[setIdFor(rec)] || state.questionnaires.main; }
+function emailNamesRowsHTML() {
+  return state.sets.map((st) => `<tr><td colspan="2" style="background:#f6f4ef;font-weight:700">${esc(st.name)}</td></tr>` + (state.questionnaires[st.id].fields || []).map((f) => `<tr><td style="white-space:normal">${esc(en(f.label).replace(/\{location\}/g, "[location]"))}</td><td><code>{{answer_${esc(f.id)}}}</code></td></tr>`).join("")).join("");
+}
+function emailTestOptionsHTML(selected) {
+  return state.sets.map((st) => `<option value="${esc(st.id)}" ${st.id === selected ? "selected" : ""}>Test the email for: ${esc(st.name)}</option>`).join("");
+}
 function setName(id) { const x = (state.sets || []).find((y) => y.id === id); return x ? x.name : id; }
 
 const state = { user: null, role: null, active: true, assignedLocationIds: [], profile: null, locations: [], questionnaire: cloneQ(DEFAULT_QUESTIONNAIRE), sets: [{ id: "main", name: "Main questionnaire" }], questionnaires: {}, orgName: "Guest Feedback System" };
@@ -1307,7 +1315,7 @@ async function viewSettings(main) {
         Then add the people who should receive the feedback on the <b>Email Destinations</b> page.
       </p>
       <div class="field"><label>EmailJS Service ID</label><input id="sEjsService" value="${esc(s.emailjsServiceId||"")}" placeholder="e.g. service_abc1234"></div>
-      <div class="field"><label>EmailJS Template ID</label><input id="sEjsTemplate" value="${esc(s.emailjsTemplateId||"")}" placeholder="e.g. template_xyz789"></div>
+      <div class="field"><label>EmailJS Template ID — default template</label><input id="sEjsTemplate" value="${esc(s.emailjsTemplateId||"")}" placeholder="e.g. template_xyz789"><div style="font-size:12px;color:var(--ink-soft);margin-top:4px">Used for every questionnaire that doesn't have its own template (set one per questionnaire in the Questionnaire Builder below).</div></div>
       <div class="field" style="margin-bottom:0"><label>EmailJS Public Key</label><input id="sEjsKey" value="${esc(s.emailjsPublicKey||"")}" placeholder="e.g. AbCdEfGhIjKlMnOp"></div>
       <details style="margin-top:14px">
         <summary style="cursor:pointer;font-size:13px;color:var(--ink-soft)">Template variables to use in EmailJS</summary>
@@ -1326,7 +1334,7 @@ async function viewSettings(main) {
         <summary style="cursor:pointer;font-size:13px;color:var(--ink-soft)">The email name of each of your questions</summary>
         <div class="table-scroll" style="margin-top:8px"><table>
           <thead><tr><th>Question</th><th>Type this in the template</th></tr></thead>
-          <tbody>${state.sets.map((st) => `<tr><td colspan="2" style="background:#f6f4ef;font-weight:700">${esc(st.name)}</td></tr>` + (state.questionnaires[st.id].fields || []).map((f) => `<tr><td style="white-space:normal">${esc(en(f.label).replace(/\{location\}/g, "[location]"))}</td><td><code>{{answer_${esc(f.id)}}}</code></td></tr>`).join("")).join("")}</tbody>
+          <tbody id="ejsNamesBody">${emailNamesRowsHTML()}</tbody>
         </table></div>
         <p style="font-size:12px;color:var(--ink-soft)">Copy the name exactly — capital letters matter. For "How did you hear about us?" you can also use <code>{{heard_about_us}}</code>.</p>
       </details>
@@ -1339,6 +1347,7 @@ async function viewSettings(main) {
         </p>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <input id="ejsFormUrl" placeholder="Web address of your guest form, e.g. https://yoursite.com/feedback.html" style="flex:1 1 100%" value="${location.protocol.startsWith("http") ? esc(location.origin + location.pathname.replace(/[^/]*$/, "") + "feedback.html") : ""}">
+          <select id="ejsTestSet" style="flex:1 1 100%" aria-label="Which questionnaire to test">${emailTestOptionsHTML("main")}</select>
           <input id="ejsTestTo" type="email" placeholder="Send the test to this email address" style="flex:1;min-width:220px">
           <button class="btn btn-gold btn-sm" id="ejsTestBtn" style="flex-shrink:0">Check &amp; Send Test Email</button>
         </div>
@@ -1366,6 +1375,11 @@ async function viewSettings(main) {
           <button class="btn btn-outline btn-sm" id="qSetDelete" style="color:var(--red)">Delete</button>
         </div>
         <div id="qSetLocs" style="margin-top:12px"></div>
+        <div style="margin-top:14px">
+          <label>EmailJS template for this questionnaire (optional)</label>
+          <input id="qSetTemplate" placeholder="e.g. template_spa123 — leave empty to use the default template from Email Notifications below">
+          <div style="font-size:12px;color:var(--ink-soft);margin-top:6px">Feedback email alerts for the locations that use this questionnaire are sent with <b>this</b> EmailJS template, so each questionnaire can have its own email layout. Create the template in EmailJS and paste its Template ID here. The names you can use in it are listed under <b>Email Notifications → “The email name of each of your questions”</b>.</div>
+        </div>
       </div>
 
       <h4 style="margin:18px 0 8px">Header (top of the form)</h4>
@@ -1435,20 +1449,23 @@ async function viewSettings(main) {
   document.getElementById("ejsTestBtn").addEventListener("click", async () => {
     const btn = document.getElementById("ejsTestBtn"), out = document.getElementById("ejsResult");
     const val = (id) => document.getElementById(id).value.trim();
-    const svc = val("sEjsService"), tpl = val("sEjsTemplate"), key = val("sEjsKey"), to = val("ejsTestTo");
+    const svc = val("sEjsService"), defaultTpl = val("sEjsTemplate"), key = val("sEjsKey"), to = val("ejsTestTo");
+    const setId = val("ejsTestSet") || "main", testSet = state.questionnaires[setId] || state.questionnaire;
+    const ownTpl = (testSet.emailTemplateId || "").trim(), tpl = ownTpl || defaultTpl;   // the template this questionnaire really uses
     const lines = [];
     const good = (m) => lines.push(`<div style="color:var(--green)">✓ ${m}</div>`);
     const bad = (m) => lines.push(`<div style="color:var(--red)">✗ ${m}</div>`);
     btn.disabled = true; btn.innerHTML = `<span class="spinner"></span> Checking…`; out.innerHTML = "";
     try {
       // 1) boxes filled in
-      const missing = [!svc && "Service ID", !tpl && "Template ID", !key && "Public Key"].filter(Boolean);
-      if (missing.length) bad(`Please fill in: <b>${missing.join(", ")}</b>.`); else good("Service ID, Template ID and Public Key are all filled in.");
+      const missing = [!svc && "Service ID", !tpl && `Template ID (a default one above, or one for “${esc(setName(setId))}” in the Questionnaire Builder)`, !key && "Public Key"].filter(Boolean);
+      if (missing.length) bad(`Please fill in: <b>${missing.join(", ")}</b>.`); else good(`Service ID, Public Key and a template are filled in. “${esc(setName(setId))}” uses <b>${esc(tpl)}</b> ${ownTpl ? "(its own template)" : "(the default template)"}.`);
+      lines.push(`<div style="color:var(--ink-soft);font-size:12.5px">Templates in use — ${state.sets.map((st) => `${esc(st.name)}: <b>${esc((state.questionnaires[st.id].emailTemplateId || "").trim() || defaultTpl || "none!")}</b>`).join(" · ")}</div>`);
       if (svc && !svc.startsWith("service_")) bad(`The Service ID normally starts with <code>service_</code> — yours is "${esc(svc)}". Check you copied the right one.`);
       if (tpl && !tpl.startsWith("template_")) bad(`The Template ID normally starts with <code>template_</code> — yours is "${esc(tpl)}". Check you copied the right one.`);
       // 2) saved? (the guest form only sees what is SAVED)
       const saved = (await Fs.getDoc(Fs.doc(db, "settings", "general"))).data() || {};
-      if (svc && saved.emailjsServiceId === svc && saved.emailjsTemplateId === tpl && saved.emailjsPublicKey === key) good("These values are saved — the guest form is using them.");
+      if (svc && (saved.emailjsServiceId || "") === svc && (saved.emailjsTemplateId || "") === defaultTpl && (saved.emailjsPublicKey || "") === key) good("These values are saved — the guest form is using them.");
       else bad("These values are <b>not saved yet</b>. The guest form only uses saved values — click <b>Save Branding &amp; Email Settings</b> (the button at the very bottom of this page).");
       // 2b) is the guest form people actually open the NEW version?
       const formUrl = val("ejsFormUrl");
@@ -1457,7 +1474,7 @@ async function viewSettings(main) {
           const res = await fetch(formUrl + (formUrl.includes("?") ? "&" : "?") + "nocache=" + Date.now(), { cache: "no-store" });
           if (!res.ok) throw new Error("HTTP " + res.status);
           const m = (await res.text()).match(/GFS_FORM_VERSION\s*=\s*(\d+)/);
-          if (m && +m[1] >= 4) good("Your live guest form (feedback.html) is the up-to-date version.");
+          if (m && +m[1] >= 5) good("Your live guest form (feedback.html) is the up-to-date version.");
           else bad("Your <b>live guest form is an OLD version</b> — that is why new email names like <code>{{heard_about_us}}</code> stay empty. Upload the newest <b>feedback.html</b> to your website (replacing the old one), then reload it with Ctrl+F5 (on a phone, clear the browser's cache).");
         } catch (e) { lines.push(`<div style="color:var(--amber)">⚠ Couldn't read the guest form at that address (${esc(e.message || e)}). Check the address, and make sure you uploaded the newest feedback.html.</div>`); }
       } else lines.push(`<div style="color:var(--amber)">⚠ Type the web address of your guest form above so I can check it is the newest version.</div>`);
@@ -1483,7 +1500,7 @@ async function viewSettings(main) {
             rating_menu: "Excellent", rating_food: "Average", rating_service: "Excellent", rating_atmosphere: "Excellent", rating_value: "Average", rating_overall: "Excellent",
             liked_best: "The staff were wonderful.", improvement_suggestion: "-", guest_name: "Test Guest", guest_contact: "-", guest_email: "-",
             ratings_summary: "Service: Excellent, Food Quality: Average", answers_summary: "What did you like best?: The staff were wonderful.",
-            heard_about_us: "Friends", ...Object.fromEntries(state.questionnaire.fields.map((f) => ["answer_" + f.id, f.type === "rating" ? "Excellent" : "Sample answer"])),
+            heard_about_us: "Friends", ...Object.fromEntries(testSet.fields.map((f) => ["answer_" + f.id, f.type === "rating" ? "Excellent" : "Sample answer"])),
           }, { publicKey: key });
           good(`EmailJS accepted the test email (status ${esc(res.status)}). Check the inbox of <b>${esc(to)}</b> — and its <b>Spam / Junk</b> folder — in the next minute.`);
         } catch (err) { bad("EmailJS did not send the test email."); lines.push(explainEmailJsError(err)); }
@@ -1503,6 +1520,7 @@ async function viewSettings(main) {
     document.getElementById("qHeaderMessage").value = en(workingQ.headerMessage); document.getElementById("qHeaderMessageAr").value = ar(workingQ.headerMessage);
     document.getElementById("qFooterTitle").value = en(workingQ.footerTitle); document.getElementById("qFooterTitleAr").value = ar(workingQ.footerTitle);
     document.getElementById("qFooterMessage").value = en(workingQ.footerMessage); document.getElementById("qFooterMessageAr").value = ar(workingQ.footerMessage);
+    document.getElementById("qSetTemplate").value = workingQ.emailTemplateId || "";
   };
   fillTexts();
 
@@ -1592,9 +1610,12 @@ async function viewSettings(main) {
     workingQ.headerMessage = { en: v("qHeaderMessage"), ar: v("qHeaderMessageAr") };
     workingQ.footerTitle = { en: v("qFooterTitle"), ar: v("qFooterTitleAr") };
     workingQ.footerMessage = { en: v("qFooterMessage"), ar: v("qFooterMessageAr") };
+    workingQ.emailTemplateId = v("qSetTemplate");
   };
   const locSetId = (l) => (state.questionnaires[l.questionnaireId] ? l.questionnaireId : "main");
   function renderSetBar() {
+    const ts = document.getElementById("ejsTestSet"); if (ts) ts.innerHTML = emailTestOptionsHTML(ts.value || "main");
+    const nb = document.getElementById("ejsNamesBody"); if (nb) nb.innerHTML = emailNamesRowsHTML();
     setSelect.innerHTML = state.sets.map((st) => `<option value="${esc(st.id)}" ${st.id === selectedSetId ? "selected" : ""}>${esc(st.name)}${st.id === "main" ? " (default)" : ""}</option>`).join("");
     document.getElementById("qSetDelete").style.display = selectedSetId === "main" ? "none" : "";
     const wrap = document.getElementById("qSetLocs");
@@ -1609,7 +1630,7 @@ async function viewSettings(main) {
   }
   function loadSelected() { workingQ = cloneQ(state.questionnaires[selectedSetId]); qDirty = false; fillTexts(); renderFieldsEditor(); renderSetBar(); }
   const saveSetIndex = () => Fs.setDoc(Fs.doc(db, "settings", "questionnaireSets"), { sets: state.sets, updatedAt: Fs.serverTimestamp() });
-  const setContentDoc = (q) => ({ headerTitle: q.headerTitle, headerMessage: q.headerMessage, footerTitle: q.footerTitle, footerMessage: q.footerMessage, fields: q.fields, updatedAt: Fs.serverTimestamp() });
+  const setContentDoc = (q) => ({ headerTitle: q.headerTitle, headerMessage: q.headerMessage, footerTitle: q.footerTitle, footerMessage: q.footerMessage, emailTemplateId: q.emailTemplateId || "", fields: q.fields, updatedAt: Fs.serverTimestamp() });
 
   // anything typed or clicked in the builder counts as an unsaved change
   const panel = document.getElementById("qPanel");
@@ -1636,6 +1657,7 @@ async function viewSettings(main) {
       if (state.sets.some((x) => x.name.toLowerCase() === name.toLowerCase())) return toast("A questionnaire with that name already exists.", "error");
       let content;
       if (document.getElementById("nsFrom").value === "copy") { readTexts(); content = cloneQ(workingQ); } else content = cloneQ(DEFAULT_QUESTIONNAIRE);
+      content.emailTemplateId = "";   // each questionnaire gets its own email template — never copy the other one's
       const id = toCamelId(name, state.sets.map((x) => x.id));
       document.getElementById("nsGo").disabled = true;
       try {
@@ -1679,6 +1701,7 @@ async function viewSettings(main) {
 
   document.getElementById("qSaveBtn").addEventListener("click", async () => {
     readTexts();
+    if (workingQ.emailTemplateId && !workingQ.emailTemplateId.startsWith("template_")) return toast("An EmailJS Template ID starts with “template_” — check what you pasted (or leave the box empty).", "error");
     if (!workingQ.headerTitle.en) return toast("The English header title can't be empty.", "error");
     if (workingQ.fields.some((f) => !en(f.label).trim())) return toast("Every question needs its English text (the Arabic is optional).", "error");
     if (workingQ.fields.some((f) => f.type === "choice" && (f.options || []).length < 2)) return toast("Choice questions need at least 2 answer options.", "error");

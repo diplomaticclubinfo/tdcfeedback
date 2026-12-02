@@ -174,7 +174,7 @@ html[dir="rtl"] .required:after{content:" *"}
 // ============================================================================
 // FIREBASE CONFIG — same project/config as your admin-dashboard.html file.
 // ============================================================================
-const GFS_FORM_VERSION = 4; // the admin's "Check & Send Test Email" reads this to tell whether the live guest form is up to date
+const GFS_FORM_VERSION = 5; // the admin's "Check & Send Test Email" reads this to tell whether the live guest form is up to date
 const firebaseConfig = {
   apiKey: "AIzaSyCqk1GufuU0smv4U_EHYaXQcl0eXzGhE5Y",
 
@@ -456,6 +456,7 @@ async function loadSet(setId) {
         headerMessage: d.headerMessage || DEFAULT_QUESTIONNAIRE.headerMessage,
         footerTitle: d.footerTitle || DEFAULT_QUESTIONNAIRE.footerTitle,
         footerMessage: d.footerMessage || DEFAULT_QUESTIONNAIRE.footerMessage,
+        emailTemplateId: (d.emailTemplateId || "").trim(),   // this questionnaire's own EmailJS template (optional)
         fields: d.fields,
       };
     }
@@ -617,15 +618,18 @@ let emailjsConfig = null;
 const emailSettingsReady = Fs.getDoc(Fs.doc(db, "settings", "general")).then((snap) => {
   if (!snap.exists()) return;
   const s = snap.data();
-  if (s.emailjsServiceId && s.emailjsTemplateId && s.emailjsPublicKey) {
-    emailjsConfig = { serviceId: s.emailjsServiceId.trim(), templateId: s.emailjsTemplateId.trim(), publicKey: s.emailjsPublicKey.trim() };
+  if (s.emailjsServiceId && s.emailjsPublicKey) {
+    emailjsConfig = { serviceId: s.emailjsServiceId.trim(), templateId: (s.emailjsTemplateId || "").trim(), publicKey: s.emailjsPublicKey.trim() };
   }
 }).catch((e) => console.warn("[Email] Could not read the email settings:", e));
 
 async function sendNotificationEmails(loc, feedbackId, data) {
   await emailSettingsReady;
   // Every reason an email might not go out is reported in the browser console (F12) instead of failing silently.
-  if (!emailjsConfig) return console.warn("[Email] Not sent: the EmailJS Service ID / Template ID / Public Key are not saved. Save them in admin.html → Settings.");
+  if (!emailjsConfig) return console.warn("[Email] Not sent: the EmailJS Service ID / Public Key are not saved. Save them in admin.html → Settings.");
+  // The questionnaire this guest answered can have its own EmailJS template (e.g. one for restaurants, one for the spa); otherwise the default one is used.
+  const templateId = (questionnaire.emailTemplateId || "").trim() || emailjsConfig.templateId;
+  if (!templateId) return console.warn("[Email] Not sent: no EmailJS Template ID for this questionnaire. Add one in admin.html → Settings (default template, or this questionnaire's own template).");
   if (!window.emailjs) return console.warn("[Email] Not sent: the EmailJS script did not load (blocked by an ad-blocker, firewall or no internet?).");
   if (!loc || !Array.isArray(loc.notifyEmails) || loc.notifyEmails.length === 0) return console.warn(`[Email] Not sent: no Notification Emails are set for "${loc && loc.name}". Add them in admin.html → Locations → Edit.`);
 
@@ -681,7 +685,7 @@ async function sendNotificationEmails(loc, feedbackId, data) {
   for (const to_email of loc.notifyEmails) {
     try {
       // The recipient is sent under several common names so it works whichever one the template's "To Email" box uses.
-      await window.emailjs.send(emailjsConfig.serviceId, emailjsConfig.templateId,
+      await window.emailjs.send(emailjsConfig.serviceId, templateId,
         { ...templateParams, to_email, email: to_email, to: to_email, recipient: to_email },
         { publicKey: emailjsConfig.publicKey });
     } catch (err) {
