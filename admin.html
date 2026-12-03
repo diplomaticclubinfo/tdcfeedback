@@ -121,8 +121,10 @@ service cloud.firestore {
   match /databases/{database}/documents {
     function signedIn() { return request.auth != null; }
     function myData() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
-    function isAdmin() { return signedIn() && myData().active == true && myData().role == 'admin'; }
-    function isUser() { return signedIn() && myData().active == true && myData().role == 'user'; }
+    function adminOf(u) { return u.active == true && u.role == 'admin'; }
+    function userOf(u) { return u.active == true && u.role == 'user'; }
+    function isAdmin() { return signedIn() && adminOf(myData()); }
+    function isUser() { return signedIn() && userOf(myData()); }
     function myLocations() { return myData().assignedLocationIds; }
 
     match /feedback/{id} {
@@ -230,7 +232,7 @@ service cloud.firestore {
 // FIREBASE CONFIG — same project/config as your feedback.html file.
 // ============================================================================
 const firebaseConfig = {
-   apiKey: "AIzaSyCqk1GufuU0smv4U_EHYaXQcl0eXzGhE5Y",
+  apiKey: "AIzaSyCqk1GufuU0smv4U_EHYaXQcl0eXzGhE5Y",
 
   authDomain: "guest-feedback-f27fb.firebaseapp.com",
 
@@ -583,6 +585,67 @@ async function writeAudit(action, detail) {
   catch (e) { console.error("audit log failed", e); }
 }
 
+// The complete Firestore security rules (same text as the comment at the top of this file),
+// shown under Settings → Security Rules so they can be copied from inside the app.
+const FIRESTORE_RULES = `rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function myData() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function adminOf(u) { return u.active == true && u.role == 'admin'; }
+    function userOf(u) { return u.active == true && u.role == 'user'; }
+    function isAdmin() { return signedIn() && adminOf(myData()); }
+    function isUser() { return signedIn() && userOf(myData()); }
+    function myLocations() { return myData().assignedLocationIds; }
+
+    match /feedback/{id} {
+      allow create: if request.resource.data.status == 'new'
+        && request.resource.data.locationId is string
+        && request.resource.data.keys().hasAll(['feedbackId','locationId','locationName','dateOfVisit','ratings','submittedAt'])
+        && request.resource.data.keys().size() <= 80
+        && request.resource.data.get('likedBest', '').size() <= 4000
+        && request.resource.data.get('improvementSuggestion', '').size() <= 4000;
+      allow read: if isAdmin() || (isUser() && resource.data.locationId in myLocations());
+      allow update, delete: if isAdmin();
+    }
+    match /locations/{id} {
+      allow read: if resource.data.active == true || isAdmin() || isUser();
+      allow write: if isAdmin();
+    }
+    match /users/{uid} {
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      allow create: if isAdmin()
+        || (signedIn() && request.auth.uid == uid && request.resource.data.role == 'admin'
+            && !exists(/databases/$(database)/documents/settings/bootstrap));
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+    match /emailRecipients/{id} { allow read, write: if isAdmin(); }
+    match /settings/bootstrap {
+      allow read: if true;
+      allow create: if signedIn() && !exists(/databases/$(database)/documents/settings/bootstrap);
+      allow update, delete: if isAdmin();
+    }
+    match /settings/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    match /auditLogs/{id} {
+      allow read: if isAdmin();
+      allow create: if isAdmin();
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+    match /counters/{id} {
+      allow read: if true;
+      allow create: if request.resource.data.value == 1;
+      allow update: if request.resource.data.value == resource.data.value + 1;
+      allow delete: if false;
+    }
+    match /{document=**} { allow read, write: if false; }
+  }
+}`;
+
 // ---------------------------------------------------------------------------
 // Bulk deletion helpers (used by the Feedback list and the Audit Log)
 // ---------------------------------------------------------------------------
@@ -596,12 +659,21 @@ function plainData(v) { // Firestore timestamps -> readable text, so a backup fi
   return v;
 }
 async function deleteDocsInBatches(coll, ids, progress) {
-  for (let i = 0; i < ids.length; i += 400) { // Firestore allows at most 500 changes per batch
-    const batch = Fs.writeBatch(db);
-    ids.slice(i, i + 400).forEach((id) => batch.delete(Fs.doc(db, coll, id)));
-    await batch.commit();
-    if (progress) progress(Math.min(i + 400, ids.length), ids.length);
-  }
+  // Firebase caps how many record look-ups the security rules may make per batch, so batches are kept small
+  // (8 deletions each) and a few run side by side to stay fast.
+  const chunks = []; for (let i = 0; i < ids.length; i += 8) chunks.push(ids.slice(i, i + 8));
+  let next = 0, done = 0;
+  const worker = async () => {
+    while (next < chunks.length) {
+      const chunk = chunks[next++];
+      const batch = Fs.writeBatch(db);
+      chunk.forEach((id) => batch.delete(Fs.doc(db, coll, id)));
+      await batch.commit();
+      done += chunk.length;
+      if (progress) progress(done, ids.length);
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
 }
 // One confirmation window for every kind of deletion: states exactly what will be
 // deleted, optionally downloads a backup copy first, and makes large deletions
@@ -632,7 +704,19 @@ function confirmDeleteModal({ title, message, coll, count, requireTyping, backup
       closeModal();
     } catch (err) {
       console.error(err);
-      status.innerHTML = `<span style="color:var(--red)">Could not finish: ${esc(err.message || err)}</span>`;
+      const denied = err && (err.code === "permission-denied" || /permission/i.test(err.message || ""));
+      status.innerHTML = denied
+        ? `<div style="padding:10px 12px;background:var(--red-tint);border-radius:10px;color:var(--ink);line-height:1.5">
+             <b style="color:var(--red)">Firebase refused this deletion</b> (“Missing or insufficient permissions”).<br>
+             This almost always means the <b>security rules published in your Firebase Console are older</b> than this version of admin.html. Nothing is wrong with your account — the rules just need to be updated once:
+             <ol style="margin:8px 0 8px 18px;padding:0"><li>Click the button below to open <b>Settings → Security Rules</b>.</li><li>Click <b>Copy the latest rules</b>.</li><li>In Firebase Console → Firestore Database → <b>Rules</b>, select everything, paste, and click <b>Publish</b>.</li><li>Come back and try again.</li></ol>
+             <button class="btn btn-gold btn-sm" id="cdFix">Take me to Security Rules</button></div>`
+        : `<span style="color:var(--red)">Could not finish: ${esc(err.message || err)}</span>`;
+      const fix = document.getElementById("cdFix");
+      if (fix) fix.addEventListener("click", () => {
+        closeModal(); location.hash = "#/settings";
+        let tries = 0; const t = setInterval(() => { const el = document.getElementById("rulesPanel"); if (el || ++tries > 30) { clearInterval(t); if (el) el.scrollIntoView({ behavior: "smooth", block: "start" }); } }, 150);
+      });
       go.disabled = false; go.textContent = "Try again"; document.getElementById("cdCancel").disabled = false;
     }
   });
@@ -1423,6 +1507,23 @@ async function viewSettings(main) {
         <button class="btn btn-outline" id="qResetBtn">Reset to Default Questionnaire</button>
       </div>
     </div>
+    <div class="panel card" id="rulesPanel">
+      <h3>Security Rules (Firestore)</h3>
+      <p style="color:var(--ink-soft);font-size:13px;margin-top:-6px">These rules in your Firebase project decide who may read, add and delete data. Whenever a new version of <b>admin.html</b> arrives, copy the latest rules here and publish them once. If something fails with <i>“Missing or insufficient permissions”</i>, this is almost always the fix.</p>
+      <ol style="font-size:13.5px;line-height:1.7;padding-left:20px;margin:0 0 12px">
+        <li>Click <b>Copy the latest rules</b>.</li>
+        <li>Open <b>Firebase Console → Firestore Database → Rules</b>.</li>
+        <li>Select everything in the editor, paste, then click <b>Publish</b>.</li>
+        <li>Come back here and click <b>Check my rules</b>.</li>
+      </ol>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+        <button class="btn btn-gold btn-sm" id="rulesCopy">Copy the latest rules</button>
+        <button class="btn btn-outline btn-sm" id="rulesCheck">Check my rules</button>
+      </div>
+      <div id="rulesResult" style="font-size:13.5px;line-height:1.7;margin-bottom:10px"></div>
+      <details><summary style="cursor:pointer;font-size:13px;color:var(--ink-soft)">Show the rules text</summary>
+        <textarea id="rulesText" readonly style="margin-top:8px;min-height:260px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;white-space:pre"></textarea></details>
+    </div>
     <button class="btn btn-gold" id="saveSettingsBtn">Save Branding &amp; Email Settings</button>`;
   document.getElementById("saveSettingsBtn").addEventListener("click", async () => {
     await Fs.setDoc(Fs.doc(db,"settings","general"), {
@@ -1435,6 +1536,39 @@ async function viewSettings(main) {
       updatedAt: Fs.serverTimestamp(),
     }, { merge: true });
     toast("Settings saved.", "success");
+  });
+
+  // ---- Security rules: copy + check ----
+  document.getElementById("rulesText").value = FIRESTORE_RULES;
+  document.getElementById("rulesCopy").addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(FIRESTORE_RULES); toast("Rules copied. Now paste them into Firebase Console → Firestore Database → Rules, and click Publish.", "success"); }
+    catch (e) { // clipboard blocked: select the text so it can be copied by hand
+      const box = document.getElementById("rulesText"); box.closest("details").open = true; box.focus(); box.select();
+      toast("Couldn't copy automatically — the text is now selected: press Ctrl+C (or Cmd+C).", "error");
+    }
+  });
+  document.getElementById("rulesCheck").addEventListener("click", async () => {
+    const btn = document.getElementById("rulesCheck"), out = document.getElementById("rulesResult");
+    btn.disabled = true; btn.innerHTML = `<span class="spinner"></span> Checking…`; out.innerHTML = "";
+    // Asks Firebase to delete 8 records that don't exist — the same kind of request the real deletion makes —
+    // so nothing is changed, but Firebase tells us whether it would be allowed.
+    const probe = async (coll) => {
+      try {
+        const batch = Fs.writeBatch(db);
+        for (let i = 0; i < 8; i++) batch.delete(Fs.doc(db, coll, "__rules_check_" + i));
+        await batch.commit(); return "ok";
+      } catch (e) { return (e.code === "permission-denied" || /permission/i.test(e.message || "")) ? "denied" : "error:" + (e.message || e); }
+    };
+    const rows = [];
+    for (const [coll, what] of [["feedback", "Deleting feedback"], ["auditLogs", "Deleting audit log entries"]]) {
+      const r = await probe(coll);
+      rows.push(r === "ok" ? `<div style="color:var(--green)">✓ ${what} is allowed.</div>`
+        : r === "denied" ? `<div style="color:var(--red)">✗ ${what} is <b>blocked</b> by your published rules.</div>`
+        : `<div style="color:var(--amber)">⚠ ${what}: could not test (${esc(r.slice(6))}).</div>`);
+    }
+    const bad = rows.some((x) => x.includes("blocked"));
+    out.innerHTML = rows.join("") + (bad ? `<div style="margin-top:6px;padding:8px 10px;background:var(--red-tint);border-radius:8px">Your published rules are out of date. Click <b>Copy the latest rules</b>, paste them into Firebase Console → Firestore Database → Rules, click <b>Publish</b>, wait a few seconds, then click <b>Check my rules</b> again.</div>` : `<div style="margin-top:6px;color:var(--green)">Your rules are up to date.</div>`);
+    btn.disabled = false; btn.textContent = "Check my rules";
   });
 
   // ---- Email check & test ----
